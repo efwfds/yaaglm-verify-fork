@@ -155,6 +155,7 @@ export const YAAGL_BUILTIN_WINE: WineDistribution[] = [
     checksum: `sha-256=${runtime.sha256}` as const,
     attributes: {
       architecture: "arm64" as const,
+      minimumMacOSVersion: runtime.minimumMacOSVersion,
       renderBackend: "d3dmetal" as const,
       supportsD3d12: true,
       winePath: "wine",
@@ -178,7 +179,7 @@ export const YAAGL_BUILTIN_WINE: WineDistribution[] = [
  * run. Both probes are best effort: an unknown host keeps every build visible,
  * which is what non-macOS development hosts and tests rely on.
  */
-async function detectWineHost(): Promise<WineHostCriteria> {
+export async function detectWineHost(): Promise<WineHostCriteria> {
   const host: WineHostCriteria = {};
   try {
     const { stdOut } = await exec(["/usr/bin/uname", "-m"]);
@@ -210,33 +211,44 @@ async function detectWineHost(): Promise<WineHostCriteria> {
 }
 
 /**
- * Hides builds this Mac cannot run. An ARM Mac can still run x86_64 builds
- * through Rosetta 2, so only an Intel Mac filters them out; every build also
- * has to satisfy its declared minimum macOS version.
+ * Explains why a build cannot run on this host, or returns undefined when it
+ * can. An ARM Mac can still run x86_64 builds through Rosetta 2, so only an
+ * Intel Mac rejects them; every build also has to satisfy its declared
+ * minimum macOS version. Unknown host facts never reject a build, which keeps
+ * non-macOS development hosts and tests working.
+ */
+export function describeWineHostIncompatibility(
+  distribution: WineDistribution,
+  host: WineHostCriteria
+): string | undefined {
+  const { architecture, minimumMacOSVersion } = distribution.attributes;
+  if (host.architecture === "x64" && architecture === "arm64") {
+    return "requires Apple silicon";
+  }
+  const hostVersion = host.macOSVersion ? coerce(host.macOSVersion) : null;
+  if (minimumMacOSVersion && hostVersion) {
+    try {
+      if (!gte(hostVersion, minimumMacOSVersion)) {
+        return `requires macOS ${minimumMacOSVersion} or later`;
+      }
+    } catch {
+      // An unparsable minimum version must not hide an otherwise usable build.
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Hides builds this Mac cannot run.
  */
 export function filterWineDistributionsForHost(
   distributions: WineDistribution[],
   host: WineHostCriteria
 ): WineDistribution[] {
-  return distributions.filter(distribution => {
-    const { architecture, minimumMacOSVersion } = distribution.attributes;
-    if (
-      host.architecture === "x64" &&
-      architecture !== undefined &&
-      architecture !== "x86_64"
-    ) {
-      return false;
-    }
-    const hostVersion = host.macOSVersion ? coerce(host.macOSVersion) : null;
-    if (minimumMacOSVersion && hostVersion) {
-      try {
-        if (!gte(hostVersion, minimumMacOSVersion)) return false;
-      } catch {
-        // An unparsable minimum version must not hide an otherwise usable build.
-      }
-    }
-    return true;
-  });
+  return distributions.filter(
+    distribution =>
+      describeWineHostIncompatibility(distribution, host) === undefined
+  );
 }
 
 export async function getWineDistributions(): Promise<WineDistribution[]> {
@@ -364,7 +376,12 @@ export async function checkWine(
     const wineDistribution = wine_versions.find(x => x.id == currrent_wine_tag);
     if (wineDistribution) {
       await migrateLegacyWineDir(currrent_wine_tag);
-      const wineReady = await isWineDistroInstalled(currrent_wine_tag);
+      // Reset deletes the shared prefix but leaves the "ready" marker behind.
+      // A prefix without system.reg is either missing or empty, so setup has
+      // to run again before the environment can be considered usable.
+      const wineReady =
+        (await isWineDistroInstalled(currrent_wine_tag)) &&
+        (await sharedPrefixInitialized());
       if (wineReady) {
         await ensureActiveWineCompatLink(currrent_wine_tag);
         return { wineReady: true, wineDistribution } as const;
@@ -384,7 +401,8 @@ export async function checkWine(
     await migrateLegacyWineDir(defaultDistro.id);
     if (
       (await getKey("wine_state").catch(() => undefined)) == "ready" &&
-      (await isWineDistroInstalled(defaultDistro.id))
+      (await isWineDistroInstalled(defaultDistro.id)) &&
+      (await sharedPrefixInitialized())
     ) {
       await ensureActiveWineCompatLink(defaultDistro.id);
       await setKey("wine_tag", defaultDistro.id);
@@ -398,6 +416,10 @@ export async function checkWine(
       wineDistribution: defaultDistro,
     } as const;
   }
+}
+
+async function sharedPrefixInitialized() {
+  return await fileOrDirExists(join(resolve("./wineprefix"), "system.reg"));
 }
 
 async function migrateLegacyWineDir(distroId: string) {
