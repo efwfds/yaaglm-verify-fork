@@ -1,0 +1,48 @@
+name: Wine recommendation probe
+
+on:
+  push:
+    branches:
+      - ci/wine-recommendation-probe
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    continue-on-error: true
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - macos-13
+          - macos-14
+          - macos-15
+          - macos-26
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+      - run: pnpm install --frozen-lockfile
+      - name: Prepare channel configuration
+        run: ./configure.sh --secrets-only
+      - name: Probe the recommended Wine on this runner
+        shell: bash
+        run: |
+          pnpm exec vitest run test/ci/wine-recommendation-probe.spec.ts --reporter=verbose 2>&1 | tee probe.log
+      - name: Write result to job summary
+        if: always()
+        shell: bash
+        run: |
+          echo "### ${{ matrix.os }}" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          grep -E "RUNNER |APPLY RECOMMENDED|Tests  " probe.log >> "$GITHUB_STEP_SUMMARY" || true
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
